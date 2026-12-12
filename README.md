@@ -23,7 +23,7 @@ The Radio's WFM default bandwidth of 150 kHz is narrow for MPX work. It cuts int
   - **Reference:** 0 dBr is the power of a sine tone giving ±19 kHz deviation.
   - **Main reading:** the RMS over a sliding 60-second window, as BS.412 specifies. For the first minute after tuning it shows the average so far, with the time covered (e.g. "12 s avg").
   - **Short-term reading:** a 1-second value is shown underneath for spotting changes quickly.
-  - **Highlight:** the reading turns amber above 0 dBr, the most common limit. Some regulators allow +3 or +6 dBr.
+  - **Highlight:** the reading turns amber above the **MPX limit** set in the menu. The default, 0 dBr, is the most common limit; some regulators allow +3 or +6 dBr.
 - **Deviation (kHz):** the peak frequency deviation over the last second, plus a max hold of the highest 1-second reading. Both turn red above ±75 kHz.
   - **How it's measured:** like a Pira analyser, the plugin takes the peak of each 50 ms window. The 1-second reading is the **second-highest** of the last 20 windows. A single isolated event, such as a noise click, is ignored, while tones and anything repeated in another window read exactly at any modulation frequency.
   - **Deviation BW** (side panel): *Full* (default) measures everything up to 96 kHz, including subcarriers. *60 kHz* measures through a flat filter that still includes RDS, which leaves out most of the receiver's high-frequency noise. Subcarriers above 60 kHz (e.g. SCA, DARC) then don't count. MPX power, pilot and RDS are unaffected by this setting.
@@ -34,6 +34,11 @@ The Radio's WFM default bandwidth of 150 kHz is narrow for MPX work. It cuts int
 - **Pilot (kHz):** the level of the 19 kHz stereo pilot as deviation, averaged over 1 second. A typical 9% pilot reads 6.75 kHz; hover over it to see it as a percentage.
   - **How:** the MPX is correlated with a 19 kHz reference over 10 ms windows, so stereo audio and noise hardly affect it.
   - **No pilot:** shows "none" below 0.5 kHz, e.g. on mono stations.
+- **Pilot freq:** the pilot's frequency, averaged over 1 second.
+  - **Colours:** green within 19 kHz ±2 Hz, the ITU-R BS.450 tolerance. Amber beyond that, and red beyond ±20 Hz, where some stereo decoders may not lock.
+  - **How:** the pilot is shifted to 0 Hz and filtered, and its rotation over 1 ms gives the frequency error. On test signals it reads within 0.01 Hz, including with programme, RDS and noise.
+  - **Clock accuracy:** the reading is relative to the SDR's sample clock, so a receiver's ppm error shows up here (1 ppm = 0.019 Hz). Set the source's ppm correction for an exact reading.
+  - Thanks to the SDR# port of this plugin for the idea and method.
 - **RDS (kHz):** the RDS injection level as peak deviation, averaged over 1 second. Typical values are 2–4 kHz; hover over it to see it as a percentage.
   - **How:** the 57 kHz band is shifted to 0 Hz and filtered to the RDS bandwidth. RDS has almost no energy exactly at 57 kHz, while noise does, so the noise in the band is estimated and removed. The remaining RMS level is converted to peak deviation with a crest factor of 1.51. That's the value real encoders show against reference instruments: a calibrated transmitter measured with MPX Tool, and a Pira P175-calibrated receiver across 21 stations, agree within 0.5%. The theoretical EN 50067 waveform would give 1.444, about 4.5% lower.
   - **Result:** readings stay accurate on noisy signals, matching a peak reading on a clean one.
@@ -58,11 +63,13 @@ The Radio's WFM default bandwidth of 150 kHz is narrow for MPX work. It cuts int
 - **CPU use:** the spectrum and all measurements are only computed while the MPX window is open. Recording and audio output carry on when it's closed. Reopening the window restarts the measurements, so the 60 s MPX power and 5 s RDS lock windows fill up again. The analysis is light anyway, about 0.3% of one desktop CPU core. Most of the plugin's CPU use is the channel filter that extracts its 384 kHz channel from the SDR's bandwidth, which recording and audio output also need.
 - **Reset:** the measurements restart automatically when the frequency or bandwidth changes. *Reset* restarts them by hand.
 - **Accuracy:** a slow DC filter removes any carrier offset first, so slight mistuning doesn't affect the readings. The IF filter does affect them: a narrow bandwidth (e.g. the Radio's 150 kHz WFM default) distorts the MPX and changes both readings. For measurements, use a bandwidth of about 200–250 kHz on a clean signal.
+- **Warnings:** the menu and the bottom of the spectrum show amber warnings when the readings can't be trusted: the source sample rate is below 384 kS/s, the followed Radio isn't in WFM mode, or the bandwidth is below 200 kHz.
 
 **WAV files:**
 - **Sample format:** Int16 (default) is enough for most uses and keeps files small. Int32 gives more dynamic range. Both clip at ±75 kHz deviation; choose Float32 if you need to capture over-deviating stations without clipping.
 - **Bandwidth:** 192 kHz sampling gives a 96 kHz Nyquist limit. Content up to about 90 kHz is clean.
 - **File size:** recordings are split into a new file before reaching the 4 GiB WAV limit, which is about 3 hours at Int16 (about 93 minutes at Int32/Float32). Int16 uses 384 kB/s, about 1.4 GB per hour.
+- **Crash safety:** the WAV header is updated every 10 seconds. If SDR++ crashes or is closed without stopping the recording, the file stays playable, up to the last update.
 - **File names:** `mpx_<frequency>Hz_<YYYYMMDD>_<HHMMSS>.wav`, in the folder you choose (default `<SDR++ root>/recordings`).
 
 ## Requirements
@@ -157,6 +164,7 @@ SDR++ remembers the device and rate selection for the stream. The option isn't a
 | dB Max / dB Min | Vertical scale |
 | Peak hold | Overlay the maximum level seen since the last reset |
 | Level units | Show deviation, pilot and RDS levels in kHz (default) or percent, where 100% = 75 kHz. Hover over Pilot/RDS to see the other unit |
+| MPX limit | MPX power above this is shown in amber: −6 to +12 dBr, default 0 dBr |
 | Deviation BW | Bandwidth of the deviation measurement: Full (default, up to 96 kHz) or 60 kHz (less receiver noise; subcarriers above 60 kHz don't count) |
 | Peak response | Deviation peak detector response time: Instant, 125 µs (default), 250 µs, 500 µs or 1 ms. Longer times read short spikes and noise lower; tones read their full peak at any setting |
 | Sample type | Int16 (default) / Int32 / Float32 WAV samples |

@@ -14,6 +14,7 @@
 #include <cstdarg>
 #include <cmath>
 #include <dsp/multirate/rational_resampler.h>
+#include <radio_interface.h>
 #include "mpx_dsp.h"
 
 #define CONCAT(a, b) ((std::string(a) + b).c_str())
@@ -23,6 +24,16 @@
 #define MPX_DEFAULT_BANDWIDTH   250000.0
 
 #define MPX_METER_FONT_SCALE    1.4f
+
+#define MPX_LIMIT_MIN           -6.0f   // Range of the MPX power limit setting (dBr)
+#define MPX_LIMIT_MAX           12.0f
+
+// Below this channel bandwidth the higher MPX sidebands are cut and the readings are affected
+#define MPX_WARN_BANDWIDTH      200000.0
+
+// ITU-R BS.450: pilot 19 kHz +/-2 Hz. Red when far enough off that stereo decoders may not lock
+#define MPX_PILOT_WARN_HZ       2.0f
+#define MPX_PILOT_BAD_HZ        20.0f
 
 // Peak response time options, in the order of MPX_DEV_RESPONSE_TIMES ("\xC2\xB5" = micro sign)
 const char* MPX_RESPONSE_NAMES = "Instant\0" "125 \xC2\xB5s\0" "250 \xC2\xB5s\0" "500 \xC2\xB5s\0" "1 ms\0";
@@ -143,6 +154,9 @@ private:
         if (conf.contains("dbMax")) { dbMax = conf["dbMax"]; }
         if (conf.contains("peakHold")) { peakHold = conf["peakHold"]; }
         if (conf.contains("levelUnits")) { levelPercent = (conf["levelUnits"] == "percent"); }
+        if (conf.contains("mpxLimit") && conf["mpxLimit"].is_number()) {
+            mpxLimitDBr = std::clamp<float>(conf["mpxLimit"], MPX_LIMIT_MIN, MPX_LIMIT_MAX);
+        }
         if (conf.contains("devBandwidth")) { devBandLimited = (conf["devBandwidth"] == "60k"); }
         if (conf.contains("devResponse")) {
             for (int i = 0; i < MPX_DEV_RESPONSE_COUNT; i++) {
@@ -199,6 +213,25 @@ private:
         if (followName.empty() || followName == name) { return NULL; }
         auto it = gui::waterfall.vfos.find(followName);
         return (it != gui::waterfall.vfos.end()) ? it->second : NULL;
+    }
+
+    // Conditions that make the MPX readings unreliable, shown in the menu and on the spectrum
+    std::vector<std::string> getWarnings() {
+        std::vector<std::string> warnings;
+        if (!enabled) { return warnings; }
+        if (sigpath::iqFrontEnd.getSampleRate() < MPX_IF_SAMPLERATE) {
+            warnings.push_back("Source sample rate is below 384 kS/s");
+        }
+        if (getFollowedVFO() && core::modComManager.interfaceExists(followName) &&
+            core::modComManager.getModuleName(followName) == "radio") {
+            int mode = -1;
+            core::modComManager.callInterface(followName, RADIO_IFACE_CMD_GET_MODE, NULL, &mode);
+            if (mode >= 0 && mode != RADIO_IFACE_MODE_WFM) { warnings.push_back(followName + " is not in WFM mode"); }
+        }
+        if (vfo && vfo->getBandwidth() < MPX_WARN_BANDWIDTH) {
+            warnings.push_back("Bandwidth below 200 kHz affects the readings");
+        }
+        return warnings;
     }
 
     VFOManager::VFO* createVFO() {
@@ -359,8 +392,8 @@ private:
         }
         if (following) { style::endDisabled(); }
 
-        if (_this->enabled && sigpath::iqFrontEnd.getSampleRate() < MPX_IF_SAMPLERATE) {
-            ImGui::TextColored(ImVec4(1.0f, 1.0f, 0.0f, 1.0f), "Source sample rate is below 384 kS/s");
+        for (auto const& w : _this->getWarnings()) {
+            ImGui::TextColored(ImVec4(1.0f, 1.0f, 0.0f, 1.0f), "%s", w.c_str());
         }
         if (_this->enabled && _this->eqActive) {
             ImGui::TextDisabled("VFO ripple corrected: %.2f dB", _this->eqRippleDb);
@@ -418,6 +451,17 @@ private:
         if (ImGui::Combo(CONCAT("##_mpx_units_", _this->name), &unitId, "kHz\0% (100% = 75 kHz)\0")) {
             _this->levelPercent = (unitId == 1);
             _this->saveSetting("levelUnits", std::string(_this->levelPercent ? "percent" : "khz"));
+        }
+
+        // MPX power above this limit is shown in amber
+        ImGui::LeftLabel("MPX limit");
+        ImGui::FillWidth();
+        if (ImGui::SliderFloat(CONCAT("##_mpx_limit_", _this->name), &_this->mpxLimitDBr, MPX_LIMIT_MIN, MPX_LIMIT_MAX, "%+.1f dBr")) {
+            _this->mpxLimitDBr = std::round(_this->mpxLimitDBr * 2.0f) / 2.0f;
+            _this->saveSetting("mpxLimit", _this->mpxLimitDBr);
+        }
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("MPX power is shown in amber above this level.\n0 dBr in most countries; some allow +3 or +6 dBr.");
         }
 
         // Bandwidth of the deviation measurement only (MPX power, pilot and RDS always use the full band)
@@ -538,7 +582,7 @@ private:
 
         float s = style::uiScale;
         ImGui::SetNextWindowSize(ImVec2(720.0f * s, 340.0f * s), ImGuiCond_FirstUseEver);
-        ImGui::SetNextWindowSizeConstraints(ImVec2(440.0f * s, 300.0f * s), ImVec2(FLT_MAX, FLT_MAX));
+        ImGui::SetNextWindowSizeConstraints(ImVec2(440.0f * s, 320.0f * s), ImVec2(FLT_MAX, FLT_MAX));
 
         bool open = true;
         std::string title = "MPX Spectrum (" + name + ")###_mpx_win_" + name;
@@ -652,7 +696,7 @@ private:
         ImGui::SetWindowFontScale(MPX_METER_FONT_SCALE);
         float valueWidth = ImGui::CalcTextSize("-00.0 dBr").x;
         ImGui::SetWindowFontScale(1.0f);
-        float rowWidth = ImGui::CalcTextSize("Pilot  00.00 kHz").x;
+        float rowWidth = ImGui::CalcTextSize("Pilot freq  00.000 kHz").x;
         float labelWidth = ImGui::CalcTextSize("Deviation (1 s peak)").x;
         return std::max<float>(std::max<float>(valueWidth, rowWidth), labelWidth) + 8.0f * style::uiScale;
     }
@@ -708,7 +752,11 @@ private:
             ImGui::TextDisabled("MPX power (60 s)");
         }
         if (valid) { snprintf(buf, sizeof(buf), "%+.1f dBr", meas.powerDBr); }
-        meterValue(valid ? ((meas.powerDBr > 0.0f) ? warnCol : normalCol) : dimCol, valid ? buf : "--.- dBr");
+        meterValue(valid ? ((meas.powerDBr > mpxLimitDBr) ? warnCol : normalCol) : dimCol, valid ? buf : "--.- dBr");
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("MPX power (ITU-R BS.412): 0 dBr = power of a sine at \xC2\xB1" "19 kHz deviation\n"
+                              "Amber above the %+.1f dBr limit (set in the menu)", mpxLimitDBr);
+        }
         if (valid) {
             meterRow(width, "1 s", dimCol, "%+.1f dBr", meas.powerShortDBr);
         }
@@ -747,6 +795,24 @@ private:
         else {
             meterRow(width, "Pilot", dimCol, "%s", valid ? "none" : noLevel);
         }
+
+        // Pilot frequency (ITU-R BS.450: 19 kHz +/-2 Hz)
+        ImVec4 goodCol = ImVec4(0.3f, 0.85f, 0.3f, 1.0f);
+        if (valid && meas.pilotPresent) {
+            float err = meas.pilotFreqHz - (float)MPX_PILOT_FREQ;
+            float absErr = fabsf(err);
+            meterRow(width, "Pilot freq", (absErr > MPX_PILOT_BAD_HZ) ? overCol : ((absErr > MPX_PILOT_WARN_HZ) ? warnCol : goodCol),
+                     "%.3f kHz", meas.pilotFreqHz / 1000.0f);
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("19 kHz pilot frequency: %.2f Hz (%+.2f Hz)\n"
+                                  "ITU-R BS.450: 19 kHz \xC2\xB1%.0f Hz. Red beyond \xC2\xB1%.0f Hz\n"
+                                  "Relative to the SDR's clock: correct its ppm error for an exact reading (1 ppm = 0.019 Hz)",
+                                  meas.pilotFreqHz, err, MPX_PILOT_WARN_HZ, MPX_PILOT_BAD_HZ);
+            }
+        }
+        else {
+            meterRow(width, "Pilot freq", dimCol, "--");
+        }
         if (valid && meas.rdsPresent) {
             formatLevel(buf, sizeof(buf), meas.rdsKHz, levelPercent, true);
             meterRow(width, "RDS", normalCol, "%s", buf);
@@ -783,7 +849,6 @@ private:
             // EN 50067: in phase or quadrature, within +/-10 degrees
             float offset = fabsf(meas.lockPhaseDeg);
             bool inTolerance = (std::min<float>(offset, fabsf(90.0f - offset)) <= 10.0f);
-            ImVec4 goodCol = ImVec4(0.3f, 0.85f, 0.3f, 1.0f);
             if (meas.locked) {
                 meterRow(width, "RDS lock", inTolerance ? goodCol : warnCol, "Yes %+.0f\xC2\xB0", meas.lockPhaseDeg);
             }
@@ -897,6 +962,14 @@ private:
             dl->AddText(ImVec2(pMin.x + (pw - ts.x) * 0.5f, pMin.y + (ph - ts.y) * 0.5f), textCol, msg);
         }
 
+        // Warnings about conditions that affect the readings, at the bottom left of the plot
+        std::vector<std::string> warnings = getWarnings();
+        float wy = pMax.y - 4.0f * s;
+        for (auto it = warnings.rbegin(); it != warnings.rend(); it++) {
+            wy -= textH;
+            dl->AddText(ImVec2(pMin.x + 6.0f * s, wy), IM_COL32(255, 200, 0, 255), it->c_str());
+        }
+
         // Cursor readout
         ImVec2 mouse = ImGui::GetMousePos();
         if (hovered && haveSpectrum && mouse.x >= pMin.x && mouse.x <= pMax.x && mouse.y >= pMin.y && mouse.y <= pMax.y) {
@@ -963,6 +1036,7 @@ private:
     float dbMax = 0.0f;
     bool peakHold = false;
     bool levelPercent = false;
+    float mpxLimitDBr = 0.0f;
     bool devBandLimited = false;
     int devResponseId = MPX_DEV_RESPONSE_DEFAULT;
     FolderSelect folderSelect;

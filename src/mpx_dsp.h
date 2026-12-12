@@ -14,6 +14,7 @@
 #include <dsp/taps/estimate_tap_count.h>
 #include <dsp/buffer/buffer.h>
 #include <utils/wav.h>
+#include "mpx_wav.h"
 #include <utils/flog.h>
 #include <fftw3.h>
 #include <algorithm>
@@ -122,6 +123,10 @@ const double MPX_DEV_RESPONSE_TIMES[MPX_DEV_RESPONSE_COUNT] = { 0.0, 125e-6, 250
 #define MPX_LOCK_MIN_BLOCKS     10      // Don't report before 1s of data
 #define MPX_LOCK_MIN_COHERENCE  0.9
 
+// Pilot frequency, from the rotation of the pilot at 0Hz (12kHz samples of the lock check), compared over
+// 1ms (unambiguous to +/-500Hz) and averaged over 1s. Relative to the SDR's clock (1 ppm = 0.019 Hz)
+#define MPX_PFREQ_LAG           12
+
 struct MPXMeasurements {
     float powerDBr;         // MPX power over the last 60s (or since reset, if shorter)
     float powerShortDBr;    // MPX power over the last 1s
@@ -130,6 +135,7 @@ struct MPXMeasurements {
     float maxDevKHz;        // Highest 1s peak deviation since reset
     float pilotKHz;         // 19kHz pilot level (deviation) over the last 1s
     bool pilotPresent;
+    float pilotFreqHz;      // Pilot frequency over the last 1s (valid when pilotPresent)
     float rdsKHz;           // RDS level (peak deviation, from noise corrected RMS) over the last 1s
     bool rdsPresent;        // Strong enough for the 1s level
     bool rdsWeak;           // Weak: rdsKHz is a 5s estimate, within about rdsUncertaintyPct
@@ -516,7 +522,7 @@ public:
         if (recording) { return true; }
         pathGen = nextPath;
         writer.setSampleType(type);
-        bytesPerSample = (type == wav::SAMP_TYPE_INT16) ? 2 : ((type == wav::SAMP_TYPE_UINT8) ? 1 : 4);
+        bytesPerSample = (type == wav::SAMP_TYPE_INT16) ? 2 : 4;
         currentPath = pathGen();
         if (!writer.open(currentPath)) {
             flog::error("MPX Analyzer: Failed to open file for recording: {0}", currentPath);
@@ -582,6 +588,8 @@ private:
             rdsDcPow = rdsTotPow = 0.0;
             rdsSubBlocks = 0;
             lockPilotSum = lockRdsSqSum = 0.0;
+            pfreqVec = 0.0;
+            pfreqPos = pfreqFill = 0;
             lockVec = 0.0;
             lockWeight = 0.0;
             lockPos = 0;
@@ -774,7 +782,15 @@ private:
                 // Squaring removes the BPSK data, leaving twice the 57kHz carrier phase
                 std::complex<double> zc(z.re, z.im);
                 lockRdsSqSum += zc * zc;
-                lockPilotSum += std::complex<double>(lockPilotBase[i].re, lockPilotBase[i].im);
+                std::complex<double> zp(lockPilotBase[i].re, lockPilotBase[i].im);
+                lockPilotSum += zp;
+
+                // Pilot frequency: the pilot at 0Hz rotates at its frequency error. Compare each sample with the
+                // one MPX_PFREQ_LAG samples earlier and sum the products (phase / lag = rotation per sample)
+                if (pfreqFill == MPX_PFREQ_LAG) { pfreqVec += zp * std::conj(pfreqDelay[pfreqPos]); }
+                else { pfreqFill++; }
+                pfreqDelay[pfreqPos] = zp;
+                pfreqPos = (pfreqPos + 1) % MPX_PFREQ_LAG;
 
                 // Power close to 57kHz (10ms means) vs total power, to tell RDS from noise
                 rdsSubSum.re += z.re;
@@ -813,6 +829,8 @@ private:
         float pilotAmp = pilotAmpCount ? (pilotAmpSum / pilotAmpCount) : 0.0f;
         pilotAmpSum = 0.0;
         pilotAmpCount = 0;
+        std::complex<double> blkPfreqVec = pfreqVec;
+        pfreqVec = 0.0;
         std::complex<double> blkLockVec = lockVec;
         double blkLockWeight = lockWeight;
         lockVec = 0.0;
@@ -833,6 +851,7 @@ private:
         powerFill = std::min<int>(powerFill + 1, MPX_POWER_LONG_BLOCKS);
 
         pilotRing[peakPos] = pilotAmp;
+        pfreqRing[peakPos] = blkPfreqVec;
         rdsDcRing[peakPos] = rdsDc;
         rdsTotRing[peakPos] = rdsTot;
         peakPos = (peakPos + 1) % MPX_PEAK_BLOCKS;
@@ -855,8 +874,10 @@ private:
             if (k <= shortCount) { shortSum += p; }
         }
         double pilotSum = 0.0, rdsDcSum = 0.0, rdsTotSum = 0.0;
+        std::complex<double> pfreqSum = 0.0;
         for (int k = 0; k < peakFill; k++) {
             pilotSum += pilotRing[k];
+            pfreqSum += pfreqRing[k];
             rdsDcSum += rdsDcRing[k];
             rdsTotSum += rdsTotRing[k];
         }
@@ -869,6 +890,7 @@ private:
         meas.maxDevKHz = devMax * (MPX_DEVIATION / 1000.0);
         meas.pilotKHz = (pilotSum / peakFill) * (MPX_DEVIATION / 1000.0);
         meas.pilotPresent = (meas.pilotKHz >= MPX_PILOT_MIN_KHZ);
+        meas.pilotFreqHz = MPX_PILOT_FREQ + std::arg(pfreqSum) * (MPX_SAMPLERATE / MPX_RDS_DECIM) / (2.0 * FL_M_PI * MPX_PFREQ_LAG);
 
         // RDS: split the band power into signal and noise using how much of each falls close to 57kHz:
         //   total = signal + noise,  dc = rdsSignalDcFraction * signal + rdsNoiseDcFraction * noise
@@ -1014,7 +1036,7 @@ private:
 
     // Recording
     std::mutex recMtx;
-    wav::Writer writer{ 1, (uint64_t)MPX_SAMPLERATE, wav::FORMAT_WAV, wav::SAMP_TYPE_FLOAT32 };
+    MPXWavWriter writer{ (uint32_t)MPX_SAMPLERATE };
     std::function<std::string()> pathGen;
     std::string currentPath;
     std::atomic<bool> recording = false;
@@ -1104,6 +1126,11 @@ private:
     dsp::complex_t* lockPilotMix;
     dsp::complex_t* lockPilotBase;
     std::complex<double> lockPilotSum = 0.0;
+    std::complex<double> pfreqDelay[MPX_PFREQ_LAG];
+    int pfreqPos = 0;
+    int pfreqFill = 0;
+    std::complex<double> pfreqVec = 0.0;
+    std::complex<double> pfreqRing[MPX_PEAK_BLOCKS];
     std::complex<double> lockRdsSqSum = 0.0;
     std::complex<double> lockVec = 0.0;
     double lockWeight = 0.0;
